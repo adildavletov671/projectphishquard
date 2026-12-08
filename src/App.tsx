@@ -14,9 +14,14 @@ import {
   Mail,
   ArrowDown,
   Check,
+  Globe,
 } from "lucide-react";
 import { analyzeEmail, RateLimitError, type AnalysisResult, type Verdict } from "@/lib/supabase";
 import { useI18n, LANGUAGES, type Language } from "@/lib/i18n";
+import { DomainCheck } from "@/components/DomainCheck";
+import { RemainingCounter } from "@/components/RemainingCounter";
+
+type Tab = "email" | "domain";
 
 function useVerdictConfig(t: (key: string) => string) {
   return {
@@ -89,7 +94,8 @@ function LanguageSwitcher({
 
 export default function App() {
   const adminKey = new URLSearchParams(window.location.search).get("admin_key") ?? undefined;
-  const { lang, setLang, t } = useI18n();
+  const { lang, setLang, t, has } = useI18n();
+  const [tab, setTab] = useState<Tab>("email");
   const verdictConfig = useVerdictConfig(t);
   const [emailText, setEmailText] = useState("");
   const [loading, setLoading] = useState(false);
@@ -99,7 +105,7 @@ export default function App() {
   const [remaining, setRemaining] = useState<number | null>(null);
   const [limit] = useState(5);
   const [isAdmin, setIsAdmin] = useState(false);
-  const formRef = useRef<HTMLFormElement>(null);
+  const formRef = useRef<HTMLDivElement>(null);
   // Incremented on every new request and on language change; a response whose id
   // no longer matches is stale (e.g. it is in the old language) and is dropped.
   const requestIdRef = useRef(0);
@@ -220,63 +226,98 @@ export default function App() {
           </button>
         </section>
 
-        {/* Form */}
-        <form ref={formRef} onSubmit={handleSubmit} className="mt-16 scroll-mt-6">
-          <div className="group relative">
-            <div className="absolute -inset-px rounded-2xl bg-gradient-to-br from-cyan-500/20 via-transparent to-emerald-500/20 opacity-0 transition-opacity duration-300 group-focus-within:opacity-100" />
-            <textarea
-              value={emailText}
-              onChange={(e) => setEmailText(e.target.value)}
-              placeholder={t("placeholder")}
-              rows={8}
-              className="relative w-full resize-y rounded-2xl border border-slate-700/80 bg-slate-900/60 p-5 text-sm leading-relaxed text-slate-100 placeholder:text-slate-600 shadow-2xl shadow-black/40 backdrop-blur-sm transition-colors focus:border-cyan-400/60 focus:outline-none sm:text-base"
-            />
+        {/* Tabs */}
+        <div ref={formRef} className="mt-16 scroll-mt-6">
+          <div role="tablist" className="mb-5 grid grid-cols-2 gap-1 rounded-xl border border-slate-800 bg-slate-900/60 p-1">
+            {(
+              [
+                { id: "email", label: t("tabEmail"), Icon: Mail },
+                { id: "domain", label: t("tabDomain"), Icon: Globe },
+              ] as const
+            ).map(({ id, label, Icon }) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={tab === id}
+                onClick={() => setTab(id)}
+                className={`flex items-center justify-center gap-2 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors focus:outline-none focus:ring-2 focus:ring-cyan-400/40 ${
+                  tab === id ? "bg-cyan-400/10 text-cyan-300" : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                <Icon className="h-4 w-4" />
+                {label}
+              </button>
+            ))}
           </div>
 
-          <button
-            type="submit"
-            disabled={loading}
-            className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 px-6 py-3.5 text-sm font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 transition-all duration-200 hover:shadow-cyan-500/40 hover:brightness-110 focus:outline-none focus:ring-2 focus:ring-cyan-400/50 disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none sm:text-base"
-          >
-            {loading ? (
-              <>
-                <Loader2 className="h-4 w-4 animate-spin" />
-                {t("analyzing")}
-              </>
-            ) : (
-              <>
-                <Send className="h-4 w-4" />
-                {t("analyzeButton")}
-              </>
-            )}
-          </button>
+          {/* Kept mounted while hidden, so switching tabs does not lose the domain result. */}
+          <div hidden={tab !== "domain"}>
+            <DomainCheck t={t} has={has} adminKey={adminKey} />
+          </div>
 
-          {!isAdmin && (rateLimited || remaining !== null) && (
-            <RemainingCounter
-              remaining={rateLimited ? 0 : remaining ?? 0}
-              limit={limit}
-              rateLimited={rateLimited}
-              t={t}
-            />
+          {tab === "email" && (
+            <>
+              {/* Form */}
+              <form onSubmit={handleSubmit}>
+                <div className="group relative">
+                  <div className="absolute -inset-px rounded-2xl bg-gradient-to-br from-cyan-500/20 via-transparent to-emerald-500/20 opacity-0 transition-opacity duration-300 group-focus-within:opacity-100" />
+                  <textarea
+                    value={emailText}
+                    onChange={(e) => setEmailText(e.target.value)}
+                    placeholder={t("placeholder")}
+                    rows={8}
+                    className="relative w-full resize-y rounded-2xl border border-slate-700/80 bg-slate-900/60 p-5 text-sm leading-relaxed text-slate-100 placeholder:text-slate-600 shadow-2xl shadow-black/40 backdrop-blur-sm transition-colors focus:border-cyan-400/60 focus:outline-none sm:text-base"
+                  />
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={loading}
+                  className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 px-6 py-3.5 text-sm font-semibold text-slate-950 shadow-lg shadow-cyan-500/20 transition-all duration-200 hover:shadow-cyan-500/40 hover:brightness-110 focus:outline-none focus:ring-2 focus:ring-cyan-400/50 disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none sm:text-base"
+                >
+                  {loading ? (
+                    <>
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                      {t("analyzing")}
+                    </>
+                  ) : (
+                    <>
+                      <Send className="h-4 w-4" />
+                      {t("analyzeButton")}
+                    </>
+                  )}
+                </button>
+
+                {!isAdmin && (rateLimited || remaining !== null) && (
+                  <RemainingCounter
+                    remaining={rateLimited ? 0 : remaining ?? 0}
+                    limit={limit}
+                    rateLimited={rateLimited}
+                    t={t}
+                  />
+                )}
+              </form>
+
+              {/* Error */}
+              {error && (
+                <div className={`mt-6 flex items-center gap-2.5 rounded-xl border px-4 py-3 text-sm ${rateLimited ? "border-amber-500/40 bg-amber-950/30 text-amber-300" : "border-red-500/40 bg-red-950/30 text-red-300"}`}>
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  {t(error)}
+                </div>
+              )}
+
+              {/* Result */}
+              {result && (
+                <div className="mt-8 space-y-4">
+                  <VerdictCard result={result} config={verdictConfig} t={t} />
+                  <FlagsList flags={result.flags} t={t} />
+                  <RecommendationBlock recommendation={result.recommendation} t={t} />
+                </div>
+              )}
+            </>
           )}
-        </form>
-
-        {/* Error */}
-        {error && (
-          <div className={`mt-6 flex items-center gap-2.5 rounded-xl border px-4 py-3 text-sm ${rateLimited ? "border-amber-500/40 bg-amber-950/30 text-amber-300" : "border-red-500/40 bg-red-950/30 text-red-300"}`}>
-            <AlertTriangle className="h-4 w-4 shrink-0" />
-            {t(error)}
-          </div>
-        )}
-
-        {/* Result */}
-        {result && (
-          <div className="mt-8 space-y-4">
-            <VerdictCard result={result} config={verdictConfig} t={t} />
-            <FlagsList flags={result.flags} t={t} />
-            <RecommendationBlock recommendation={result.recommendation} t={t} />
-          </div>
-        )}
+        </div>
 
         {/* Footer */}
         <footer className="mt-16 text-center text-xs text-slate-600">
@@ -413,31 +454,6 @@ function RecommendationBlock({
 
 function capitalize(s: string) {
   return s ? s.charAt(0).toLocaleUpperCase() + s.slice(1) : s;
-}
-
-// Counter text comes from the "remainingOf" template, e.g. "{remaining} из {limit}"
-// (RU/EN) or "{limit}-тен {remaining}" (KZ), so each language keeps its own word order.
-function RemainingCounter({
-  remaining,
-  limit,
-  rateLimited,
-  t,
-}: {
-  remaining: number;
-  limit: number;
-  rateLimited: boolean;
-  t: (key: string) => string;
-}) {
-  const [before, after = ""] = t("remainingOf")
-    .replace("{limit}", String(limit))
-    .split("{remaining}");
-  return (
-    <p className={`mt-3 text-center text-xs ${rateLimited ? "text-amber-400/80" : "text-slate-500"}`}>
-      {t("remaining")} {before}
-      <span className={`font-semibold ${rateLimited ? "" : "text-cyan-400"}`}>{remaining}</span>
-      {after}
-    </p>
-  );
 }
 
 function pickFlagIcon(type: string) {

@@ -4,6 +4,8 @@
 
 A web service that checks suspicious emails, text messages and chat messages for phishing and social engineering. Paste the text, and an LLM returns a verdict (`dangerous` / `suspicious` / `safe`), a confidence score, the red flags it found, and advice on what to do next. Built for Kazakhstan: it knows local banks and services (Kaspi, Halyk, Forte, Onay), and both the UI and the analysis are available in Russian, Kazakh and English.
 
+A second tab, **Domain check**, grades a company domain's email and web security (SPF, DMARC, DKIM, MX, HTTPS) without any LLM and produces a plain-text report that can be pasted into an email.
+
 **Live demo:** https://projectphishquard.vercel.app
 
 ## Tech stack
@@ -17,8 +19,12 @@ A web service that checks suspicious emails, text messages and chat messages for
 
 ```
 Browser (React) ──► Supabase Edge Function `analyze-email` ──► OpenRouter (LLM)
+       │                  │
+       │                  └──► Postgres: per-IP rate limit, total checks counter
+       │
+       └──────────► Supabase Edge Function `check-domain` ──► DNS over HTTPS, the domain's website
                           │
-                          └──► Postgres: per-IP rate limit, total checks counter
+                          └──► Postgres: atomic per-IP rate limit
 ```
 
 - The frontend talks only to the Edge Function. The LLM provider key lives in the function's secrets and never reaches the browser.
@@ -36,6 +42,17 @@ Early versions flagged ordinary bank SMS as suspicious. The prompt was refined u
 - Transactional SMS and bank promotions whose links all point to the official domain or its subdomains (`forte.kz`, `something.forte.kz`) are `safe`; a promotion deadline is marketing, not pressure.
 - Lookalike domains (`forte-kz.com`, `f0rte.kz`, `forte.kz.bonus-credit.ru`) and URL shorteners don't qualify for this exception, so it can't be bypassed with a fake link.
 - Every rule exists in all three language versions of the prompt and is covered by regression scenarios: bank phishing, BEC ("the CEO is in a meeting, pay this supplier now"), "Mom is in the hospital, send money", "a friend texting from a new number", plus legitimate verification codes and bank ads.
+
+## Domain check
+
+The **Domain check** tab is a free, deterministic check of a domain's email and website security, meant for small businesses ("I checked your domain, here's what I found"). There is no LLM: the `check-domain` Edge Function reads public DNS records over DNS-over-HTTPS and opens only the website's home page.
+
+- **SPF** (record count, syntax, the final `all` qualifier, the 10-lookup limit, missing includes), **DMARC** (policy, `pct`, subdomain policy, report address, inherited from the parent domain), **DKIM** by ~25 common selectors plus the ones the detected mail provider uses, **MX** (mail provider, null MX) and **HTTPS** (certificate, HTTP → HTTPS redirect, HSTS).
+- A score of 0–100 and a grade A–F. Checks that don't apply or couldn't be verified are left out of the score instead of counting as failures. If anyone can send mail in the domain's name (no DMARC enforcement), the page shows a prominent warning and the grade is capped at C.
+- DKIM selectors can't be listed through DNS, so "not found by common selectors" is reported as inconclusive (half the weight) and never as "missing".
+- The server returns only codes and parameters; every explanation and recommendation lives in `src/locales/*.json`, so the result re-renders on a language switch. **Copy report as text** builds a plain-text report in the current UI language for pasting into an email.
+- 10 checks per IP per day (an IPv6 address counts per /64), with an atomic `INSERT … ON CONFLICT … RETURNING` counter that only `service_role` can call. Invalid input is rejected before the counter is touched.
+- SSRF guards: the input must be a bare domain name, the website is requested only if every A/AAAA address is public, only on ports 80/443, and redirects are followed only within the same organizational domain. The response contains only verdicts (reachable / redirects / HSTS max-age), never HTTP statuses, URLs or page content.
 
 ## Vulnerabilities found and fixed
 
