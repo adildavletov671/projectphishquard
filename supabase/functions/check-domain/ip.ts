@@ -87,3 +87,20 @@ export function isPublicIp(ip: string): boolean {
   if (v6) return isPublicV6(v6);
   return false;
 }
+
+/**
+ * Key for the per-IP rate limit. An IPv6 user usually gets a whole /64 from the ISP
+ * (2^64 addresses), so counting exact addresses would let them rotate freely:
+ * count the /64 network instead ("2001:db8:1:2::"). IPv4 and IPv4-mapped IPv6 are
+ * counted per address. Anything unparsable is returned as is (the DB rejects non-inet).
+ */
+export function rateLimitKey(ip: string): string {
+  const trimmed = ip.trim();
+  if (parseV4(trimmed)) return trimmed;
+  const g = parseV6(trimmed);
+  if (!g) return trimmed;
+  if (g.slice(0, 5).every((x) => x === 0) && g[5] === 0xffff) {
+    return `${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`;
+  }
+  return `${g.slice(0, 4).map((x) => x.toString(16)).join(":")}::`;
+}

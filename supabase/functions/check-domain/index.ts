@@ -13,6 +13,7 @@ import { checkDkim, dkimNotApplicable } from "./dkim.ts";
 import { checkMx } from "./mx.ts";
 import { checkHttps } from "./https.ts";
 import { computeScore } from "./score.ts";
+import { rateLimitKey } from "./ip.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -76,7 +77,7 @@ Deno.serve(async (req: Request) => {
         auth: { persistSession: false, autoRefreshToken: false },
       });
       const { data, error } = await supabase.rpc("increment_domain_check", {
-        p_ip: getClientIp(req),
+        p_ip: rateLimitKey(getClientIp(req)), // IPv6 counted per /64, see ip.ts
         p_limit: DAILY_LIMIT,
       });
       const row = Array.isArray(data) ? data[0] : data;

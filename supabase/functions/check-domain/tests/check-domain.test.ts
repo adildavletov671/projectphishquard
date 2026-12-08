@@ -3,14 +3,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { normalizeDomain, organizationalDomain } from "../validate.ts";
-import { isPublicIp } from "../ip.ts";
+import { isPublicIp, rateLimitKey } from "../ip.ts";
 import { checkSpf, parseSpf } from "../spf.ts";
 import { checkDmarc } from "../dmarc.ts";
 import { checkDkim, dkimNotApplicable } from "../dkim.ts";
 import { checkMx } from "../mx.ts";
 import { computeScore } from "../score.ts";
 import { parseDohTxt, Resolver } from "../dns.ts";
-import { classifyFetchError, hstsMaxAge } from "../https.ts";
+import { checkHttps, classifyFetchError, followChain, hstsMaxAge } from "../https.ts";
 import type { CheckResult, DnsLookup, MxRecord, Status } from "../types.ts";
 
 // ---------- helpers ----------
@@ -405,4 +405,117 @@ test("dkim: null MX domain -> not applicable, left out of the score", () => {
   const r = dkimNotApplicable();
   assert.equal(r.skipped, true);
   assert.deepEqual(codes(r), ["dkim_not_applicable_null_mx"]);
+});
+
+// ---------- ip.ts: rate limit key ----------
+
+test("rate limit key: IPv4 as is, IPv6 per /64, mapped IPv6 as IPv4", () => {
+  assert.equal(rateLimitKey("203.0.113.7"), "203.0.113.7");
+  assert.equal(rateLimitKey("2a02:1234:5678:9abc:1:2:3:4"), "2a02:1234:5678:9abc::");
+  assert.equal(rateLimitKey("2a02:1234:5678:9abc:ffff::1"), "2a02:1234:5678:9abc::"); // same /64 -> same key
+  assert.equal(rateLimitKey("2a02:db8::1"), "2a02:db8:0:0::");
+  assert.equal(rateLimitKey("::ffff:198.51.100.9"), "198.51.100.9");
+});
+
+// ---------- https.ts: redirects, SSRF guards, response shape (fetch mocked) ----------
+
+type FakePage = { status: number; location?: string; hsts?: string } | { throws: string };
+
+function fakeFetch(pages: Record<string, FakePage>, calls: string[]) {
+  return (async (input: string | URL | Request) => {
+    const url = String(input);
+    calls.push(url);
+    const p = pages[url];
+    if (!p) throw new TypeError(`connection refused ${url}`);
+    if ("throws" in p) throw new TypeError(p.throws);
+    const headers = new Headers();
+    if (p.location) headers.set("location", p.location);
+    if (p.hsts) headers.set("strict-transport-security", p.hsts);
+    return new Response(null, { status: p.status, headers });
+  }) as typeof fetch;
+}
+
+const publicDns = (extra: Record<string, ZoneValue> = {}) =>
+  mockDns({ "A d.kz": ["93.184.216.34"], "A www.d.kz": ["93.184.216.34"], ...extra });
+
+test("https: http -> https on www, HSTS 1 year -> pass, no status/URL in the response", async () => {
+  const calls: string[] = [];
+  const r = await checkHttps(
+    publicDns(),
+    "d.kz",
+    fakeFetch(
+      {
+        "https://d.kz/": { status: 301, location: "https://www.d.kz/" },
+        "https://www.d.kz/": { status: 200, hsts: "max-age=31536000" },
+        "http://d.kz/": { status: 301, location: "https://d.kz/" },
+      },
+      calls,
+    ),
+  );
+  assert.equal(r.status, "pass");
+  assert.deepEqual(r.details, { httpsReachable: true, httpRedirectsToHttps: true, hstsMaxAge: 31536000 });
+  assert.deepEqual(codes(r), ["https_ok"]);
+});
+
+test("https: redirect to another domain is judged by Location but never requested", async () => {
+  const calls: string[] = [];
+  const chain = await followChain(
+    publicDns(),
+    "http://d.kz/",
+    fakeFetch({ "http://d.kz/": { status: 302, location: "https://other-brand.com/landing" } }, calls),
+  );
+  assert.equal(chain.ok, true);
+  assert.equal(chain.endUrl, "https://other-brand.com/landing");
+  assert.deepEqual(calls, ["http://d.kz/"]);
+});
+
+test("https: same-domain redirect to a private IP is blocked before fetch", async () => {
+  const calls: string[] = [];
+  const chain = await followChain(
+    publicDns({ "A in.d.kz": ["10.0.0.5"] }),
+    "http://d.kz/",
+    fakeFetch({ "http://d.kz/": { status: 301, location: "http://in.d.kz/" } }, calls),
+  );
+  assert.equal(chain.ok, false);
+  assert.equal(chain.error, "blocked");
+  assert.deepEqual(calls, ["http://d.kz/"]);
+});
+
+test("https: redirect to a non-standard port, IP literal or other scheme is never requested", async () => {
+  for (const location of ["http://d.kz:8080/", "https://www.d.kz:8443/", "http://127.0.0.1/", "http://[::1]/", "http://169.254.169.254/latest/", "file:///etc/passwd"]) {
+    const calls: string[] = [];
+    const chain = await followChain(publicDns(), "http://d.kz/", fakeFetch({ "http://d.kz/": { status: 301, location } }, calls));
+    assert.deepEqual(calls, ["http://d.kz/"], location); // only the first request was made
+    assert.notEqual(chain.endUrl?.startsWith("https://"), true, location); // never counts as "redirects to HTTPS"
+  }
+});
+
+test("https: expired certificate, plain HTTP without redirect", async () => {
+  const r = await checkHttps(
+    publicDns(),
+    "d.kz",
+    fakeFetch(
+      {
+        "https://d.kz/": { throws: "invalid peer certificate: certificate expired: verification time" },
+        "http://d.kz/": { status: 200 },
+      },
+      [],
+    ),
+  );
+  assert.equal(r.status, "fail");
+  assert.deepEqual(codes(r), ["https_cert_expired", "http_no_redirect"]);
+  assert.equal(r.details.httpsReachable, false);
+});
+
+test("https: domain resolving to a private IP is skipped without any request", async () => {
+  const calls: string[] = [];
+  const r = await checkHttps(mockDns({ "A d.kz": ["127.0.0.1"] }), "d.kz", fakeFetch({}, calls));
+  assert.equal(r.skipped, true);
+  assert.deepEqual(codes(r), ["https_skipped_private_ip"]);
+  assert.equal(calls.length, 0);
+});
+
+test("https: DNS error is 'error', not 'no website'", async () => {
+  const r = await checkHttps(mockDns({ "A d.kz": new Error("SERVFAIL") }), "d.kz", fakeFetch({}, []));
+  assert.equal(r.status, "error");
 });
