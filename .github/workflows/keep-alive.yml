@@ -1,16 +1,39 @@
 # Keeps the free-tier Supabase project from being paused for inactivity.
-# Makes a read-only request to the `stats` table via the REST API with the anon key.
-# Fails (and GitHub emails the repo owner) if the response is not HTTP 200.
+#
+# Supabase pauses a Free project when it sees too little database activity over
+# the previous week; its docs say "a few requests a day is usually enough", with
+# no guarantee (only paid plans are never paused). A ping every 3 days was NOT
+# enough: the project was paused between 2026-11-28 and 2026-12-02.
+#
+# What this does:
+#   - every 6 hours makes a read-only request to the `stats` table via the REST
+#     API with the anon key (PostgREST runs a real query, so it counts as
+#     database activity); GitHub often starts scheduled runs hours late, so
+#     several runs a day keep the real gap well under a day;
+#   - retries up to 3 attempts, so a single network glitch is not an alarm;
+#   - on failure opens ONE issue "Supabase keep-alive failing" (no duplicates
+#     while it is open), and closes it automatically once a ping succeeds again.
+#
+# Note: GitHub disables scheduled workflows in public repos after 60 days
+# without repository activity; GitHub emails before that, re-enable in Actions.
 name: Supabase keep-alive
 
 on:
   schedule:
-    # 06:00 UTC on every 3rd day of the month (gap is never longer than 3 days)
-    - cron: "0 6 */3 * *"
+    # Every 6 hours at minute 17 (the top of the hour is GitHub's busiest time).
+    - cron: "17 */6 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
+  issues: write
+
+concurrency:
+  group: supabase-keep-alive
+  cancel-in-progress: false
+
+env:
+  ISSUE_TITLE: "Supabase keep-alive failing"
 
 jobs:
   ping:
@@ -27,15 +50,62 @@ jobs:
             exit 1
           fi
 
-          status=$(curl -sS -o body.json -w '%{http_code}' --max-time 30 \
-            "${SUPABASE_URL%/}/rest/v1/stats?select=id&limit=1" \
-            -H "apikey: $SUPABASE_ANON_KEY" \
-            -H "Authorization: Bearer $SUPABASE_ANON_KEY") || status="000"
+          url="${SUPABASE_URL%/}/rest/v1/stats?select=id&limit=1"
+          status="000"
+          for attempt in 1 2 3; do
+            status=$(curl -sS -o body.json -w '%{http_code}' --max-time 30 "$url" \
+              -H "apikey: $SUPABASE_ANON_KEY" \
+              -H "Authorization: Bearer $SUPABASE_ANON_KEY") || status="000"
+            echo "Attempt $attempt: HTTP $status"
+            if [ "$status" = "200" ]; then
+              break
+            fi
+            if [ "$attempt" -lt 3 ]; then
+              sleep 20
+            fi
+          done
 
-          echo "HTTP status: $status"
           if [ "$status" != "200" ]; then
             echo "::error::Supabase responded with HTTP $status (project may be paused or keys invalid)"
             head -c 300 body.json 2>/dev/null || true
             exit 1
           fi
           echo "Supabase is awake."
+
+      - name: Open an issue on failure (one per outage)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+            --json number,title -q ".[] | select(.title == \"$ISSUE_TITLE\") | .number" | head -n 1)
+          if [ -n "$existing" ]; then
+            echo "Issue #$existing is already open, not creating a duplicate."
+            exit 0
+          fi
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$(cat <<EOF
+          The scheduled keep-alive ping to Supabase failed: $RUN_URL
+
+          Most likely the free-tier project was paused for inactivity, so production is down.
+
+          What to do:
+          1. Supabase Dashboard -> project projectphishquard -> Resume / Restore project.
+          2. Wait until the project is healthy, then run this workflow manually (Actions -> Supabase keep-alive -> Run workflow).
+          3. The next successful run closes this issue automatically.
+
+          If the project is active, check the repository secrets SUPABASE_URL and SUPABASE_ANON_KEY.
+          EOF
+          )"
+
+      - name: Close the outage issue after recovery
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+            --json number,title -q ".[] | select(.title == \"$ISSUE_TITLE\") | .number" |
+          while read -r number; do
+            gh issue close "$number" --repo "$GITHUB_REPOSITORY" --comment "Keep-alive ping succeeded again: $RUN_URL"
+          done
