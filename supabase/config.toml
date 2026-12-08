@@ -1,2 +1,5 @@
 [functions.analyze-email]
 verify_jwt = true
+
+[functions.check-domain]
+verify_jwt = true

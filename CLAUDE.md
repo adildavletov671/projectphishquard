@@ -81,6 +81,7 @@ CLI стоит как dev-зависимость, запуск через `npx s
 3. Мелкие долги:
    - 3 старые ошибки `npm run lint` (неиспользуемый `Verdict` в App.tsx, `let` → `const` в функции)
    - Гонка в лимите `analyze-email`: сначала `select`, потом `update`/`insert` — параллельные запросы с одного IP могут проскочить лимит. Исправить отдельным шагом ПОСЛЕ фичи «Проверка домена» тем же способом, что в `check-domain`: атомарная SQL-функция с `INSERT … ON CONFLICT DO UPDATE … RETURNING count`, вызывать может только `service_role`
+   - `analyze-email` работает fail-open: если нет `SUPABASE_URL`/`SUPABASE_SERVICE_ROLE_KEY`, лимит молча пропускается (`if (!isAdmin && supabaseUrl && serviceRoleKey)`) и проверки бесплатны без ограничений. Исправить ВМЕСТЕ с гонкой: без этих переменных отвечать 500, как `check-domain` (fail-closed)
 
 ## Как работаем
 - Одно изменение за раз, после каждого — проверка руками на localhost
