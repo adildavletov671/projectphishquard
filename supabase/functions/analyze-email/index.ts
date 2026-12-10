@@ -1,5 +1,6 @@
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.45.4";
+import { rateLimitKey } from "../_shared/ip.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -240,30 +241,38 @@ Deno.serve(async (req: Request) => {
 
     let remaining = DAILY_LIMIT;
 
-    if (!isAdmin && supabaseUrl && serviceRoleKey) {
-      const supabase = createClient(supabaseUrl, serviceRoleKey, {
-        auth: { persistSession: false, autoRefreshToken: false },
-      });
-
-      const today = new Date().toISOString().slice(0, 10);
-
-      const { data: existing, error: selectErr } = await supabase
-        .from("rate_limits")
-        .select("id, count")
-        .eq("ip", clientIp)
-        .eq("check_date", today)
-        .maybeSingle();
-
-      if (selectErr) {
+    if (!isAdmin) {
+      // Fail closed: without the service role the limit cannot be enforced, so refuse
+      // instead of silently giving unlimited free checks (same as check-domain).
+      if (!supabaseUrl || !serviceRoleKey) {
+        console.error("rate limit: SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing");
         return new Response(
-          JSON.stringify({ error: "Не удалось проверить лимит проверок. Попробуйте позже." }),
+          JSON.stringify({ error: "internal" }),
           { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
         );
       }
 
-      let currentCount = existing?.count ?? 0;
+      const supabase = createClient(supabaseUrl, serviceRoleKey, {
+        auth: { persistSession: false, autoRefreshToken: false },
+      });
 
-      if (currentCount >= DAILY_LIMIT) {
+      // Atomic check-and-increment (migration 20261211120000): parallel requests from one IP
+      // cannot both pass the limit. Counted before calling the model, so a failed model call
+      // still counts. IPv6 is counted per /64 (rateLimitKey), IPv4 per address.
+      const { data, error } = await supabase.rpc("increment_check", {
+        p_ip: rateLimitKey(clientIp),
+        p_limit: DAILY_LIMIT,
+      });
+      const row = Array.isArray(data) ? data[0] : data;
+      if (error || !row) {
+        console.error("rate limit rpc failed", error?.message);
+        return new Response(
+          JSON.stringify({ error: "internal" }),
+          { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      }
+
+      if (!row.allowed) {
         return new Response(
           JSON.stringify({
             error: "rate_limit_exceeded",
@@ -274,31 +283,7 @@ Deno.serve(async (req: Request) => {
         );
       }
 
-      // Increment counter before calling the model so a failed model call still counts
-      if (existing) {
-        const { error: updateErr } = await supabase
-          .from("rate_limits")
-          .update({ count: currentCount + 1, updated_at: new Date().toISOString() })
-          .eq("id", existing.id);
-        if (updateErr) {
-          return new Response(
-            JSON.stringify({ error: "Не удалось обновить лимит проверок. Попробуйте позже." }),
-            { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-          );
-        }
-      } else {
-        const { error: insertErr } = await supabase
-          .from("rate_limits")
-          .insert({ ip: clientIp, check_date: today, count: 1 });
-        if (insertErr) {
-          return new Response(
-            JSON.stringify({ error: "Не удалось сохранить лимит проверок. Попробуйте позже." }),
-            { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-          );
-        }
-      }
-
-      remaining = DAILY_LIMIT - (currentCount + 1);
+      remaining = Math.max(DAILY_LIMIT - row.used, 0);
     }
 
     // --- Call OpenRouter ---
