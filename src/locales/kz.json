@@ -199,5 +199,7 @@
   "dc.s.https_unavailable": "сайт тек қорғалмаған HTTP арқылы жұмыс істейді",
   "dc.s.https_cert_expired": "сайттың SSL-сертификатының мерзімі өткен",
   "dc.s.https_cert_untrusted": "браузерлер сайттың SSL-сертификатына сенбейді",
-  "dc.s.https_cert_name_mismatch": "SSL-сертификат басқа атқа берілген"
+  "dc.s.https_cert_name_mismatch": "SSL-сертификат басқа атқа берілген",
+  "dc.f.spf_lookups_near_limit_atLimit": "SPF рұқсат етілген {limit} DNS-сұраудың {count}-ін пайдаланады — шекте тұр.",
+  "dc.r.spf_lookups_near_limit_atLimit": "Жаңа тарату сервисін қоспас бұрын SPF-тен пайдаланылмайтын include-тарды алып тастаңыз, әйтпесе жазба бұзылады."
 }

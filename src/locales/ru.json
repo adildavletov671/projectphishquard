@@ -199,5 +199,7 @@
   "dc.s.https_unavailable": "сайт работает только по незащищённому HTTP",
   "dc.s.https_cert_expired": "SSL-сертификат сайта просрочен",
   "dc.s.https_cert_untrusted": "браузеры не доверяют SSL-сертификату сайта",
-  "dc.s.https_cert_name_mismatch": "SSL-сертификат выдан на другое имя"
+  "dc.s.https_cert_name_mismatch": "SSL-сертификат выдан на другое имя",
+  "dc.f.spf_lookups_near_limit_atLimit": "SPF использует {count} из {limit} допустимых DNS-запросов — на пределе.",
+  "dc.r.spf_lookups_near_limit_atLimit": "Перед подключением нового сервиса рассылок уберите из SPF неиспользуемые include, иначе запись сломается."
 }

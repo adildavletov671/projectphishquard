@@ -199,5 +199,7 @@
   "dc.s.https_unavailable": "the website only works over insecure HTTP",
   "dc.s.https_cert_expired": "the website's SSL certificate has expired",
   "dc.s.https_cert_untrusted": "browsers do not trust the website's SSL certificate",
-  "dc.s.https_cert_name_mismatch": "the SSL certificate is issued for a different name"
+  "dc.s.https_cert_name_mismatch": "the SSL certificate is issued for a different name",
+  "dc.f.spf_lookups_near_limit_atLimit": "SPF uses {count} of the {limit} allowed DNS lookups — at the limit.",
+  "dc.r.spf_lookups_near_limit_atLimit": "Before adding another mailing service, remove unused includes from SPF, or the record will break."
 }

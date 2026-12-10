@@ -53,6 +53,10 @@ function spfAllViaRedirect(check: CheckResult | undefined): string | null {
 function findingKey(f: Finding, check?: CheckResult): string {
   // "at least N lookups" when the walk stopped early.
   if (f.code === "spf_too_many_lookups" && f.params?.atLeast === true) return "spf_too_many_lookups_atLeast";
+  // Exactly at the limit (e.g. 10 of 10) is "at the limit", not "close to it".
+  if (f.code === "spf_lookups_near_limit" && typeof f.params?.count === "number" && f.params.count === f.params.limit) {
+    return "spf_lookups_near_limit_atLimit";
+  }
   if (SPF_ALL_CODES.has(f.code) && spfAllViaRedirect(check)) return `${f.code}_redirect`;
   return f.code;
 }
