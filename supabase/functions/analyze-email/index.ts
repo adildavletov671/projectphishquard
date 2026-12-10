@@ -201,6 +201,25 @@ function getClientIp(req: Request): string {
   return "0.0.0.0";
 }
 
+// Errors go to the client as a code only (texts live in src/locales/*.json); details go to
+// the function logs via console.error. Never log secrets, the email text or the model's
+// output: they may contain the user's personal data.
+function errorResponse(code: string, status: number): Response {
+  return new Response(JSON.stringify({ error: code }), {
+    status,
+    headers: { ...corsHeaders, "Content-Type": "application/json" },
+  });
+}
+
+/** Safe one-line description of an exception for the logs. */
+function describeError(err: unknown): string {
+  if (!(err instanceof Error)) return typeof err;
+  // V8 puts a snippet of the parsed input into SyntaxError messages
+  // ('Unexpected token ..., "<input>" is not valid JSON'): that can be the user's text.
+  if (err.name === "SyntaxError") return "SyntaxError";
+  return `${err.name}: ${err.message}`.slice(0, 300);
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
@@ -209,22 +228,23 @@ Deno.serve(async (req: Request) => {
   try {
     const apiKey = Deno.env.get("OPENROUTER_API_KEY");
     if (!apiKey) {
-      return new Response(
-        JSON.stringify({ error: "OpenRouter API key не настроен" }),
-        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
+      console.error("config: OPENROUTER_API_KEY is not set");
+      return errorResponse("internal", 500);
     }
 
-    const { emailText, adminKey, lang } = await req.json();
+    let body: { emailText?: unknown; adminKey?: unknown; lang?: unknown };
+    try {
+      body = await req.json();
+    } catch {
+      return errorResponse("invalid_request", 400);
+    }
+    const { emailText, adminKey, lang } = body ?? {};
     if (!emailText || typeof emailText !== "string" || emailText.trim().length === 0) {
-      return new Response(
-        JSON.stringify({ error: "Текст письма обязателен" }),
-        { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
+      return errorResponse("empty_text", 400);
     }
 
     const validLangs: Lang[] = ["ru", "kz", "en"];
-    const effectiveLang: Lang = validLangs.includes(lang) ? lang : "ru";
+    const effectiveLang: Lang = validLangs.includes(lang as Lang) ? (lang as Lang) : "ru";
 
     // --- Admin bypass ---
     const configuredAdminKey = Deno.env.get("ADMIN_KEY");
@@ -246,10 +266,7 @@ Deno.serve(async (req: Request) => {
       // instead of silently giving unlimited free checks (same as check-domain).
       if (!supabaseUrl || !serviceRoleKey) {
         console.error("rate limit: SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY missing");
-        return new Response(
-          JSON.stringify({ error: "internal" }),
-          { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-        );
+        return errorResponse("internal", 500);
       }
 
       const supabase = createClient(supabaseUrl, serviceRoleKey, {
@@ -266,10 +283,7 @@ Deno.serve(async (req: Request) => {
       const row = Array.isArray(data) ? data[0] : data;
       if (error || !row) {
         console.error("rate limit rpc failed", error?.message);
-        return new Response(
-          JSON.stringify({ error: "internal" }),
-          { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-        );
+        return errorResponse("internal", 500);
       }
 
       if (!row.allowed) {
@@ -307,39 +321,40 @@ Deno.serve(async (req: Request) => {
     });
 
     if (!response.ok) {
-      const errText = await response.text();
-      return new Response(
-        JSON.stringify({ error: `Ошибка OpenRouter: ${response.status}`, detail: errText.slice(0, 200) }),
-        { status: 502, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      // Log only OpenRouter's own error code/message. Its error body may carry
+      // metadata.flagged_input / metadata.raw (moderation, provider errors) that echo
+      // the user's text, so the body is never logged whole and never sent to the client.
+      const errBody = await response.json().catch(() => null);
+      const upstream = errBody?.error ?? {};
+      console.error(
+        "openrouter error",
+        response.status,
+        typeof upstream.code === "number" || typeof upstream.code === "string" ? upstream.code : "-",
+        typeof upstream.message === "string" ? upstream.message.slice(0, 200) : "-",
       );
+      return errorResponse("upstream_error", 502);
     }
 
     const data = await response.json();
     const content = data?.choices?.[0]?.message?.content;
 
     if (!content) {
-      return new Response(
-        JSON.stringify({ error: "Пустой ответ от модели" }),
-        { status: 502, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
+      console.error("openrouter: empty content, finish_reason:", data?.choices?.[0]?.finish_reason ?? "-");
+      return errorResponse("invalid_json", 502);
     }
 
     let parsed;
     try {
       parsed = JSON.parse(content);
     } catch {
-      return new Response(
-        JSON.stringify({ error: "invalid_json" }),
-        { status: 502, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
+      console.error("model returned non-JSON content, length:", String(content).length);
+      return errorResponse("invalid_json", 502);
     }
 
     const validVerdicts = ["dangerous", "suspicious", "safe"];
     if (!validVerdicts.includes(parsed.verdict)) {
-      return new Response(
-        JSON.stringify({ error: "invalid_json" }),
-        { status: 502, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-      );
+      console.error("model returned an unexpected verdict, type:", typeof parsed.verdict);
+      return errorResponse("invalid_json", 502);
     }
 
     let flags = Array.isArray(parsed.flags) ? parsed.flags : [];
@@ -368,8 +383,9 @@ Deno.serve(async (req: Request) => {
           auth: { persistSession: false, autoRefreshToken: false },
         });
         await statsClient.rpc("increment_total_checks");
-      } catch {
+      } catch (err) {
         // counter failure must not affect the user's result
+        console.error("stats counter failed", describeError(err));
       }
     }
 
@@ -387,9 +403,7 @@ Deno.serve(async (req: Request) => {
       { status: 200, headers: { ...corsHeaders, "Content-Type": "application/json" } }
     );
   } catch (err) {
-    return new Response(
-      JSON.stringify({ error: err.message || "Внутренняя ошибка" }),
-      { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
-    );
+    console.error("analyze-email failed", describeError(err));
+    return errorResponse("internal", 500);
   }
 });
