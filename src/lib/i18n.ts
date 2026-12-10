@@ -33,11 +33,29 @@ export function useI18n() {
   }, [lang]);
 
   const t = useCallback(
-    (key: string): string => {
-      return dictionaries[lang][key] ?? dictionaries.ru[key] ?? key;
+    (key: string, params?: Record<string, unknown>): string => {
+      const text = dictionaries[lang][key] ?? dictionaries.ru[key] ?? key;
+      return params ? interpolate(text, params) : text;
     },
     [lang]
   );
 
-  return { lang, setLang, t };
+  /** True when the key exists (in this language or the RU fallback). */
+  const has = useCallback(
+    (key: string): boolean => key in dictionaries[lang] || key in dictionaries.ru,
+    [lang]
+  );
+
+  return { lang, setLang, t, has };
+}
+
+export type TFunction = (key: string, params?: Record<string, unknown>) => string;
+
+/** Replaces {name} with params.name; arrays are joined with ", ". Unknown names stay as is. */
+export function interpolate(text: string, params: Record<string, unknown>): string {
+  return text.replace(/\{(\w+)\}/g, (whole, name: string) => {
+    const v = params[name];
+    if (v === undefined || v === null) return whole;
+    return Array.isArray(v) ? v.join(", ") : String(v);
+  });
 }
