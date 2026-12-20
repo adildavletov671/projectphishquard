@@ -9,6 +9,14 @@ const corsHeaders = {
 };
 
 const DAILY_LIMIT = 5;
+// Longest email text accepted, in JS string length (UTF-16 units, = characters for
+// Cyrillic/Latin). Same value as MAX_EMAIL_CHARS in src/lib/supabase.ts. Bounds the
+// prompt size, so one request cannot cost much or run into the model's context limit.
+const MAX_EMAIL_CHARS = 10_000;
+// Cap on the model's answer. A normal verdict JSON is a few hundred tokens; this stops a
+// crafted email from making the model write for so long that every attempt times out.
+// A truncated answer is not valid JSON and ends as invalid_json (no refund).
+const MAX_OUTPUT_TOKENS = 1_000;
 
 type Lang = "ru" | "kz" | "en";
 
@@ -343,6 +351,10 @@ Deno.serve(async (req: Request) => {
     if (!emailText || typeof emailText !== "string" || emailText.trim().length === 0) {
       return errorResponse("empty_text", 400);
     }
+    // Before the rate limit: a rejected text does not spend a check.
+    if (emailText.length > MAX_EMAIL_CHARS) {
+      return errorResponse("text_too_long", 400);
+    }
 
     const validLangs: Lang[] = ["ru", "kz", "en"];
     const effectiveLang: Lang = validLangs.includes(lang as Lang) ? (lang as Lang) : "ru";
@@ -426,6 +438,7 @@ Deno.serve(async (req: Request) => {
           { role: "user", content: USER_PROMPTS[effectiveLang].replace("{email}", emailText) },
         ],
         temperature: 0,
+        max_tokens: MAX_OUTPUT_TOKENS,
         response_format: { type: "json_object" },
       }),
     );
@@ -452,7 +465,13 @@ Deno.serve(async (req: Request) => {
     try {
       parsed = JSON.parse(content);
     } catch {
-      console.error("model returned non-JSON content, length:", String(content).length);
+      // finish_reason "length" = the answer hit MAX_OUTPUT_TOKENS and was cut off.
+      console.error(
+        "model returned non-JSON content, length:",
+        String(content).length,
+        "finish_reason:",
+        data?.choices?.[0]?.finish_reason ?? "-",
+      );
       return errorResponse("invalid_json", 502);
     }
 
@@ -482,7 +501,9 @@ Deno.serve(async (req: Request) => {
     }
 
     // --- Increment global checks counter (best-effort, never blocks the response) ---
-    if (supabaseUrl && serviceRoleKey) {
+    // Admin checks (prompt tests, the daily health-check workflow) are not counted:
+    // the public counter shows real users' checks only.
+    if (!isAdmin && supabaseUrl && serviceRoleKey) {
       try {
         const statsClient = createClient(supabaseUrl, serviceRoleKey, {
           auth: { persistSession: false, autoRefreshToken: false },

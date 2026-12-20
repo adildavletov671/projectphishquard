@@ -16,7 +16,7 @@ import {
   Check,
   Globe,
 } from "lucide-react";
-import { analyzeEmail, RateLimitError, type AnalysisResult, type Verdict } from "@/lib/supabase";
+import { analyzeEmail, MAX_EMAIL_CHARS, RateLimitError, type AnalysisResult, type Verdict } from "@/lib/supabase";
 import { useI18n, LANGUAGES, type Language } from "@/lib/i18n";
 import { DomainCheck } from "@/components/DomainCheck";
 import { RemainingCounter } from "@/components/RemainingCounter";
@@ -130,6 +130,12 @@ export default function App() {
       setResult(null);
       return;
     }
+    // Same check as the server (which also enforces it): no request, no check spent.
+    if (emailText.length > MAX_EMAIL_CHARS) {
+      setError("errorTooLong");
+      setResult(null);
+      return;
+    }
     const requestId = ++requestIdRef.current;
     setLoading(true);
     setError(null);
@@ -149,6 +155,8 @@ export default function App() {
         setError("errorRateLimit");
         setRateLimited(true);
         setRemaining(0);
+      } else if (err instanceof Error && err.message === "text_too_long") {
+        setError("errorTooLong");
       } else {
         setError("errorGeneric");
       }
@@ -271,6 +279,18 @@ export default function App() {
                   />
                 </div>
 
+                {/* Length counter: shown only near the limit, red when over it. No maxLength on
+                    the textarea on purpose: it would silently cut a pasted email. */}
+                {emailText.length > MAX_EMAIL_CHARS * 0.8 && (
+                  <p
+                    className={`mt-2 text-right text-xs tabular-nums ${
+                      emailText.length > MAX_EMAIL_CHARS ? "text-red-400" : "text-slate-500"
+                    }`}
+                  >
+                    {formatThousands(emailText.length)} / {formatThousands(MAX_EMAIL_CHARS)}
+                  </p>
+                )}
+
                 <button
                   type="submit"
                   disabled={loading}
@@ -303,7 +323,7 @@ export default function App() {
               {error && (
                 <div className={`mt-6 flex items-center gap-2.5 rounded-xl border px-4 py-3 text-sm ${rateLimited ? "border-amber-500/40 bg-amber-950/30 text-amber-300" : "border-red-500/40 bg-red-950/30 text-red-300"}`}>
                   <AlertTriangle className="h-4 w-4 shrink-0" />
-                  {t(error)}
+                  {t(error, { max: formatThousands(MAX_EMAIL_CHARS) })}
                 </div>
               )}
 
@@ -454,6 +474,11 @@ function RecommendationBlock({
 
 function capitalize(s: string) {
   return s ? s.charAt(0).toLocaleUpperCase() + s.slice(1) : s;
+}
+
+/** 10000 -> "10 000" (no-break space). Not toLocaleString: browsers lack proper kk-KZ data. */
+function formatThousands(n: number): string {
+  return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, " ");
 }
 
 function pickFlagIcon(type: string) {

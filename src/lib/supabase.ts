@@ -1,6 +1,9 @@
 const SUPABASE_URL = import.meta.env.VITE_SUPABASE_URL;
 const SUPABASE_ANON_KEY = import.meta.env.VITE_SUPABASE_ANON_KEY;
 
+/** Longest email text the server accepts (MAX_EMAIL_CHARS in analyze-email): keep in sync. */
+export const MAX_EMAIL_CHARS = 10_000;
+
 export async function analyzeEmail(
   emailText: string,
   adminKey?: string,
@@ -27,8 +30,8 @@ export async function analyzeEmail(
   }
 
   if (!response.ok) {
-    if (body?.error === "invalid_json") {
-      throw new Error("invalid_json");
+    if (body?.error === "invalid_json" || body?.error === "text_too_long") {
+      throw new Error(body.error);
     }
     throw new Error("request_failed");
   }
