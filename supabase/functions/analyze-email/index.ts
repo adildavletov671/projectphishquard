@@ -220,6 +220,102 @@ function describeError(err: unknown): string {
   return `${err.name}: ${err.message}`.slice(0, 300);
 }
 
+// --- OpenRouter call with retries ---
+// Transient failures (429, 5xx, network error, timeout) are retried up to 2 times with a
+// pause; anything else (400 bad request, 401 bad key, 402 no credits, 403 moderation) is
+// final at once, because repeating it cannot help. Worst case for the user is bounded by
+// OPENROUTER_TOTAL_BUDGET_MS (well under the Edge Function wall-clock limit).
+const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
+const OPENROUTER_ATTEMPT_TIMEOUT_MS = 15_000;
+const OPENROUTER_RETRY_DELAYS_MS = [1_000, 2_000]; // one entry per retry
+const OPENROUTER_TOTAL_BUDGET_MS = 40_000;
+// Don't start an attempt that has less time than this left: it would only time out.
+const OPENROUTER_MIN_ATTEMPT_MS = 3_000;
+
+type UpstreamResult =
+  // Parsed OpenRouter JSON; its shape is checked where it is used.
+  // deno-lint-ignore no-explicit-any
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  | { ok: true; data: any }
+  // retriable: the last failure was transient (exhausted retries), not a final 4xx.
+  | { ok: false; retriable: boolean };
+
+function isRetriableStatus(status: number): boolean {
+  return status === 429 || status >= 500;
+}
+
+/**
+ * Logs only OpenRouter's own error code/message. Its error body may carry
+ * metadata.flagged_input / metadata.raw (moderation, provider errors) that echo the
+ * user's text, so the body is never logged whole and never sent to the client.
+ */
+function logUpstreamError(attempt: number, status: number, error: unknown): void {
+  const e = (error && typeof error === "object" ? error : {}) as { code?: unknown; message?: unknown };
+  console.error(
+    "openrouter error",
+    `attempt ${attempt}`,
+    status,
+    typeof e.code === "number" || typeof e.code === "string" ? e.code : "-",
+    typeof e.message === "string" ? e.message.slice(0, 200) : "-",
+  );
+}
+
+async function callOpenRouter(apiKey: string, requestBody: string): Promise<UpstreamResult> {
+  const deadline = Date.now() + OPENROUTER_TOTAL_BUDGET_MS;
+
+  for (let attempt = 1; ; attempt++) {
+    const timeoutMs = Math.min(OPENROUTER_ATTEMPT_TIMEOUT_MS, deadline - Date.now());
+    let retriable: boolean;
+
+    try {
+      // The timeout also covers reading the body: OpenRouter may send 200 headers at once
+      // and keep the connection open while the model works.
+      const response = await fetch(OPENROUTER_URL, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          "HTTP-Referer": "https://phishguard.app",
+          "X-Title": "PhishGuard",
+        },
+        body: requestBody,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+
+      const payload = await response.json().catch((err) => {
+        // Unreadable body: on a 200 that is a broken/aborted response, retry it.
+        if (response.ok) throw err;
+        return null;
+      });
+
+      if (response.ok && !payload?.error) {
+        return { ok: true, data: payload };
+      }
+
+      // OpenRouter can also report a failure inside a 200 body ({ error: { code, ... } })
+      // when the provider fails after the headers were sent.
+      const code = payload?.error?.code;
+      const status = response.ok ? (typeof code === "number" ? code : 502) : response.status;
+      logUpstreamError(attempt, status, payload?.error);
+      retriable = isRetriableStatus(status);
+    } catch (err) {
+      // Network error, timeout (TimeoutError) or a broken 200 body.
+      console.error("openrouter request failed", `attempt ${attempt}`, describeError(err));
+      retriable = true;
+    }
+
+    const delay = OPENROUTER_RETRY_DELAYS_MS[attempt - 1];
+    if (!retriable || delay === undefined) {
+      return { ok: false, retriable };
+    }
+    if (deadline - Date.now() - delay < OPENROUTER_MIN_ATTEMPT_MS) {
+      console.error("openrouter: time budget exhausted, no more retries");
+      return { ok: false, retriable };
+    }
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
@@ -300,16 +396,10 @@ Deno.serve(async (req: Request) => {
       remaining = Math.max(DAILY_LIMIT - row.used, 0);
     }
 
-    // --- Call OpenRouter ---
-    const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://phishguard.app",
-        "X-Title": "PhishGuard",
-      },
-      body: JSON.stringify({
+    // --- Call OpenRouter (with retries for transient failures) ---
+    const upstream = await callOpenRouter(
+      apiKey,
+      JSON.stringify({
         model: "openai/gpt-4o-mini",
         messages: [
           { role: "system", content: SYSTEM_PROMPTS[effectiveLang] },
@@ -318,24 +408,13 @@ Deno.serve(async (req: Request) => {
         temperature: 0,
         response_format: { type: "json_object" },
       }),
-    });
+    );
 
-    if (!response.ok) {
-      // Log only OpenRouter's own error code/message. Its error body may carry
-      // metadata.flagged_input / metadata.raw (moderation, provider errors) that echo
-      // the user's text, so the body is never logged whole and never sent to the client.
-      const errBody = await response.json().catch(() => null);
-      const upstream = errBody?.error ?? {};
-      console.error(
-        "openrouter error",
-        response.status,
-        typeof upstream.code === "number" || typeof upstream.code === "string" ? upstream.code : "-",
-        typeof upstream.message === "string" ? upstream.message.slice(0, 200) : "-",
-      );
+    if (!upstream.ok) {
       return errorResponse("upstream_error", 502);
     }
 
-    const data = await response.json();
+    const data = upstream.data;
     const content = data?.choices?.[0]?.message?.content;
 
     if (!content) {
