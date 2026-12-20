@@ -22,6 +22,7 @@
   "footer": "The result is advisory and does not guarantee accuracy.",
   "errorEmpty": "Paste the email text to check",
   "errorGeneric": "Could not analyze, please try again",
+  "errorTooLong": "The text is too long: {max} characters at most. Paste the essentials — the sender, the links and what the message asks for.",
   "errorRateLimit": "You have reached the daily limit of free checks (5 per day). Please try again tomorrow.",
   "verdictDangerous": "Dangerous",
   "verdictSuspicious": "Suspicious",

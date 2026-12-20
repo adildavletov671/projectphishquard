@@ -1,0 +1,143 @@
+# Daily end-to-end check that email analysis works on production.
+#
+# keep-alive.yml only proves the database is awake. This one calls the real
+# analyze-email Edge Function, so it also catches a broken OpenRouter key, an empty
+# OpenRouter balance, a failed function deploy or a model that stopped answering.
+#
+# What this does:
+#   - once a day sends a short test message to analyze-email with ADMIN_KEY (admin
+#     bypass: it does not spend anyone's daily limit; the function's own retries on
+#     429/5xx already run inside one call);
+#   - passes only if the answer is HTTP 200 with a string `verdict` and `admin: true`
+#     (without `admin: true` the ADMIN_KEY secret is wrong or missing in Supabase);
+#   - makes 2 attempts 60 s apart, so a single short blip is not an alarm;
+#   - on failure opens ONE issue "analyze-email health check failing" (no duplicates
+#     while it is open), and closes it automatically after the next successful run.
+#
+# Secrets handling: ADMIN_KEY goes into the request body file via jq (never on a
+# command line, never in the URL), the request body is never printed, and the log
+# shows only the HTTP status, the error code or the verdict. GitHub also masks
+# secret values in logs, but we do not rely on that. Never add `set -x` here.
+#
+# Note: admin checks still increase the public "total checks" counter (+1 a day).
+name: analyze-email health check
+
+on:
+  schedule:
+    # Once a day at 05:43 UTC (11:43 in Astana); off the top of the hour, which is
+    # GitHub's busiest time.
+    - cron: "43 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: analyze-email-health
+  cancel-in-progress: false
+
+env:
+  ISSUE_TITLE: "analyze-email health check failing"
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Call analyze-email with a test message
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          ADMIN_KEY: ${{ secrets.ADMIN_KEY }}
+        run: |
+          if [ -z "$SUPABASE_URL" ] || [ -z "$SUPABASE_ANON_KEY" ] || [ -z "$ADMIN_KEY" ]; then
+            echo "::error::Secrets SUPABASE_URL, SUPABASE_ANON_KEY and/or ADMIN_KEY are not set"
+            exit 1
+          fi
+
+          # Request body with the admin key, built from the environment by jq and
+          # written to a file that is never printed.
+          jq -n --arg key "$ADMIN_KEY" '{
+            emailText: "Your Kaspi verification code is 4821. Do not share this code with anyone, even a bank employee.",
+            adminKey: $key,
+            lang: "en"
+          }' > request.json
+          trap 'rm -f request.json response.json' EXIT
+
+          url="${SUPABASE_URL%/}/functions/v1/analyze-email"
+          ok=false
+          for attempt in 1 2; do
+            # --max-time covers the function's own retry budget (40 s) plus overhead.
+            status=$(curl -sS -o response.json -w '%{http_code}' --max-time 90 \
+              -X POST "$url" \
+              -H "apikey: $SUPABASE_ANON_KEY" \
+              -H "Authorization: Bearer $SUPABASE_ANON_KEY" \
+              -H "Content-Type: application/json" \
+              --data-binary @request.json) || status="000"
+
+            # Print only safe fields: the verdict, or the server's error code.
+            verdict=$(jq -r 'if (.verdict | type) == "string" then .verdict else "" end' response.json 2>/dev/null || true)
+            admin=$(jq -r '.admin == true' response.json 2>/dev/null || echo false)
+            error_code=$(jq -r '.error // "" | tostring | .[0:40]' response.json 2>/dev/null || true)
+            echo "Attempt $attempt: HTTP $status, verdict=${verdict:--}, admin=$admin, error=${error_code:--}"
+
+            if [ "$status" = "200" ] && [ -n "$verdict" ] && [ "$admin" = "true" ]; then
+              ok=true
+              break
+            fi
+            if [ "$attempt" -lt 2 ]; then
+              sleep 60
+            fi
+          done
+
+          if [ "$ok" != "true" ]; then
+            if [ "$status" = "200" ] && [ "$admin" != "true" ]; then
+              echo "::error::analyze-email answered without admin: true (ADMIN_KEY in GitHub and in Supabase secrets differ?)"
+            else
+              echo "::error::analyze-email health check failed: HTTP $status, error=${error_code:--}"
+            fi
+            exit 1
+          fi
+          echo "analyze-email works: verdict=$verdict"
+
+      - name: Open an issue on failure (one per outage)
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+            --json number,title -q ".[] | select(.title == \"$ISSUE_TITLE\") | .number" | head -n 1)
+          if [ -n "$existing" ]; then
+            echo "Issue #$existing is already open, not creating a duplicate."
+            exit 0
+          fi
+          gh issue create --repo "$GITHUB_REPOSITORY" --title "$ISSUE_TITLE" --body "$(cat <<EOF
+          The daily test call to the analyze-email Edge Function failed: $RUN_URL
+
+          Email checks on production are probably broken for users right now.
+
+          What to do:
+          1. Look at the run log above for the HTTP status and error code.
+          2. Check the function logs: https://supabase.com/dashboard/project/bajpoetehnbiiugfuygj/functions/analyze-email/logs
+             - upstream_error: OpenRouter problem (outage, key revoked, balance empty) - check the OpenRouter dashboard.
+             - internal: function config (secrets) or database problem.
+             - HTTP 000 / 5xx with no code: project paused or function not deployed - see also the keep-alive issue.
+             - admin=false: ADMIN_KEY in repository secrets and in Supabase Edge Function secrets differ.
+          3. After fixing, run this workflow manually (Actions -> analyze-email health check -> Run workflow).
+             A successful run closes this issue automatically.
+          EOF
+          )"
+
+      - name: Close the outage issue after recovery
+        if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
+            --json number,title -q ".[] | select(.title == \"$ISSUE_TITLE\") | .number" |
+          while read -r number; do
+            gh issue close "$number" --repo "$GITHUB_REPOSITORY" --comment "analyze-email health check succeeded again: $RUN_URL"
+          done

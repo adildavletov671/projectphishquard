@@ -9,6 +9,14 @@ const corsHeaders = {
 };
 
 const DAILY_LIMIT = 5;
+// Longest email text accepted, in JS string length (UTF-16 units, = characters for
+// Cyrillic/Latin). Same value as MAX_EMAIL_CHARS in src/lib/supabase.ts. Bounds the
+// prompt size, so one request cannot cost much or run into the model's context limit.
+const MAX_EMAIL_CHARS = 10_000;
+// Cap on the model's answer. A normal verdict JSON is a few hundred tokens; this stops a
+// crafted email from making the model write for so long that every attempt times out.
+// A truncated answer is not valid JSON and ends as invalid_json (no refund).
+const MAX_OUTPUT_TOKENS = 1_000;
 
 type Lang = "ru" | "kz" | "en";
 
@@ -220,6 +228,107 @@ function describeError(err: unknown): string {
   return `${err.name}: ${err.message}`.slice(0, 300);
 }
 
+// --- OpenRouter call with retries ---
+// Transient failures (429, 5xx, network error, timeout) are retried up to 2 times with a
+// pause; anything else (400 bad request, 401 bad key, 402 no credits, 403 moderation) is
+// final at once, because repeating it cannot help. Worst case for the user is bounded by
+// OPENROUTER_TOTAL_BUDGET_MS (well under the Edge Function wall-clock limit).
+const OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions";
+const OPENROUTER_ATTEMPT_TIMEOUT_MS = 15_000;
+const OPENROUTER_RETRY_DELAYS_MS = [1_000, 2_000]; // one entry per retry
+const OPENROUTER_TOTAL_BUDGET_MS = 40_000;
+// Don't start an attempt that has less time than this left: it would only time out.
+const OPENROUTER_MIN_ATTEMPT_MS = 3_000;
+
+type UpstreamResult =
+  // Parsed OpenRouter JSON; its shape is checked where it is used.
+  // deno-lint-ignore no-explicit-any
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  | { ok: true; data: any }
+  // refundable: every attempt failed with 429 / 5xx / a network error (retries exhausted).
+  // A final 4xx is not refundable (bad input, moderation, no credits), and neither is a
+  // run where any attempt timed out: a long answer can be provoked by a crafted email,
+  // and OpenRouter has likely billed the timed-out attempt.
+  | { ok: false; refundable: boolean };
+
+function isRetriableStatus(status: number): boolean {
+  return status === 429 || status >= 500;
+}
+
+/**
+ * Logs only OpenRouter's own error code/message. Its error body may carry
+ * metadata.flagged_input / metadata.raw (moderation, provider errors) that echo the
+ * user's text, so the body is never logged whole and never sent to the client.
+ */
+function logUpstreamError(attempt: number, status: number, error: unknown): void {
+  const e = (error && typeof error === "object" ? error : {}) as { code?: unknown; message?: unknown };
+  console.error(
+    "openrouter error",
+    `attempt ${attempt}`,
+    status,
+    typeof e.code === "number" || typeof e.code === "string" ? e.code : "-",
+    typeof e.message === "string" ? e.message.slice(0, 200) : "-",
+  );
+}
+
+async function callOpenRouter(apiKey: string, requestBody: string): Promise<UpstreamResult> {
+  const deadline = Date.now() + OPENROUTER_TOTAL_BUDGET_MS;
+  let sawTimeout = false;
+
+  for (let attempt = 1; ; attempt++) {
+    const timeoutMs = Math.min(OPENROUTER_ATTEMPT_TIMEOUT_MS, deadline - Date.now());
+    let retriable: boolean;
+
+    try {
+      // The timeout also covers reading the body: OpenRouter may send 200 headers at once
+      // and keep the connection open while the model works.
+      const response = await fetch(OPENROUTER_URL, {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${apiKey}`,
+          "Content-Type": "application/json",
+          "HTTP-Referer": "https://phishguard.app",
+          "X-Title": "PhishGuard",
+        },
+        body: requestBody,
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+
+      const payload = await response.json().catch((err) => {
+        // Unreadable body: on a 200 that is a broken/aborted response, retry it.
+        if (response.ok) throw err;
+        return null;
+      });
+
+      if (response.ok && !payload?.error) {
+        return { ok: true, data: payload };
+      }
+
+      // OpenRouter can also report a failure inside a 200 body ({ error: { code, ... } })
+      // when the provider fails after the headers were sent.
+      const code = payload?.error?.code;
+      const status = response.ok ? (typeof code === "number" ? code : 502) : response.status;
+      logUpstreamError(attempt, status, payload?.error);
+      retriable = isRetriableStatus(status);
+    } catch (err) {
+      // Network error, timeout (TimeoutError) or a broken 200 body.
+      console.error("openrouter request failed", `attempt ${attempt}`, describeError(err));
+      if (err instanceof Error && err.name === "TimeoutError") sawTimeout = true;
+      retriable = true;
+    }
+
+    const delay = OPENROUTER_RETRY_DELAYS_MS[attempt - 1];
+    if (!retriable || delay === undefined) {
+      return { ok: false, refundable: retriable && !sawTimeout };
+    }
+    if (deadline - Date.now() - delay < OPENROUTER_MIN_ATTEMPT_MS) {
+      console.error("openrouter: time budget exhausted, no more retries");
+      return { ok: false, refundable: retriable && !sawTimeout };
+    }
+    await new Promise((resolve) => setTimeout(resolve, delay));
+  }
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
@@ -242,6 +351,10 @@ Deno.serve(async (req: Request) => {
     if (!emailText || typeof emailText !== "string" || emailText.trim().length === 0) {
       return errorResponse("empty_text", 400);
     }
+    // Before the rate limit: a rejected text does not spend a check.
+    if (emailText.length > MAX_EMAIL_CHARS) {
+      return errorResponse("text_too_long", 400);
+    }
 
     const validLangs: Lang[] = ["ru", "kz", "en"];
     const effectiveLang: Lang = validLangs.includes(lang as Lang) ? (lang as Lang) : "ru";
@@ -260,6 +373,8 @@ Deno.serve(async (req: Request) => {
     const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
 
     let remaining = DAILY_LIMIT;
+    // Set only when a check was counted (not for admin): used to give it back on upstream_error.
+    let refund: (() => Promise<void>) | null = null;
 
     if (!isAdmin) {
       // Fail closed: without the service role the limit cannot be enforced, so refuse
@@ -274,10 +389,14 @@ Deno.serve(async (req: Request) => {
       });
 
       // Atomic check-and-increment (migration 20261211120000): parallel requests from one IP
-      // cannot both pass the limit. Counted before calling the model, so a failed model call
-      // still counts. IPv6 is counted per /64 (rateLimitKey), IPv4 per address.
+      // cannot both pass the limit. Counted before calling the model; a failed model call is
+      // given back only in the upstream_error case below. IPv6 is counted per /64
+      // (rateLimitKey), IPv4 per address.
+      const ipKey = rateLimitKey(clientIp);
+      // UTC day of this count, so a refund after midnight goes to the right row.
+      const checkDate = new Date().toISOString().slice(0, 10);
       const { data, error } = await supabase.rpc("increment_check", {
-        p_ip: rateLimitKey(clientIp),
+        p_ip: ipKey,
         p_limit: DAILY_LIMIT,
       });
       const row = Array.isArray(data) ? data[0] : data;
@@ -298,44 +417,43 @@ Deno.serve(async (req: Request) => {
       }
 
       remaining = Math.max(DAILY_LIMIT - row.used, 0);
+
+      refund = async () => {
+        // Best effort: if this fails the user just keeps the old behavior (check spent).
+        const { error: refundError } = await supabase.rpc("refund_check", {
+          p_ip: ipKey,
+          p_check_date: checkDate,
+        });
+        if (refundError) console.error("refund_check rpc failed", refundError.message);
+      };
     }
 
-    // --- Call OpenRouter ---
-    const response = await fetch("https://openrouter.ai/api/v1/chat/completions", {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${apiKey}`,
-        "Content-Type": "application/json",
-        "HTTP-Referer": "https://phishguard.app",
-        "X-Title": "PhishGuard",
-      },
-      body: JSON.stringify({
+    // --- Call OpenRouter (with retries for transient failures) ---
+    const upstream = await callOpenRouter(
+      apiKey,
+      JSON.stringify({
         model: "openai/gpt-4o-mini",
         messages: [
           { role: "system", content: SYSTEM_PROMPTS[effectiveLang] },
           { role: "user", content: USER_PROMPTS[effectiveLang].replace("{email}", emailText) },
         ],
         temperature: 0,
+        max_tokens: MAX_OUTPUT_TOKENS,
         response_format: { type: "json_object" },
       }),
-    });
+    );
 
-    if (!response.ok) {
-      // Log only OpenRouter's own error code/message. Its error body may carry
-      // metadata.flagged_input / metadata.raw (moderation, provider errors) that echo
-      // the user's text, so the body is never logged whole and never sent to the client.
-      const errBody = await response.json().catch(() => null);
-      const upstream = errBody?.error ?? {};
-      console.error(
-        "openrouter error",
-        response.status,
-        typeof upstream.code === "number" || typeof upstream.code === "string" ? upstream.code : "-",
-        typeof upstream.message === "string" ? upstream.message.slice(0, 200) : "-",
-      );
+    if (!upstream.ok) {
+      // Give the check back only for OpenRouter's own transient failures after the retries
+      // ran out. Never for invalid_json, a final 4xx or a timeout: a crafted email can cause
+      // those, and refunding them would let it burn the OpenRouter balance past the limit.
+      if (upstream.refundable && refund) {
+        await refund();
+      }
       return errorResponse("upstream_error", 502);
     }
 
-    const data = await response.json();
+    const data = upstream.data;
     const content = data?.choices?.[0]?.message?.content;
 
     if (!content) {
@@ -347,7 +465,13 @@ Deno.serve(async (req: Request) => {
     try {
       parsed = JSON.parse(content);
     } catch {
-      console.error("model returned non-JSON content, length:", String(content).length);
+      // finish_reason "length" = the answer hit MAX_OUTPUT_TOKENS and was cut off.
+      console.error(
+        "model returned non-JSON content, length:",
+        String(content).length,
+        "finish_reason:",
+        data?.choices?.[0]?.finish_reason ?? "-",
+      );
       return errorResponse("invalid_json", 502);
     }
 
@@ -377,7 +501,9 @@ Deno.serve(async (req: Request) => {
     }
 
     // --- Increment global checks counter (best-effort, never blocks the response) ---
-    if (supabaseUrl && serviceRoleKey) {
+    // Admin checks (prompt tests, the daily health-check workflow) are not counted:
+    // the public counter shows real users' checks only.
+    if (!isAdmin && supabaseUrl && serviceRoleKey) {
       try {
         const statsClient = createClient(supabaseUrl, serviceRoleKey, {
           auth: { persistSession: false, autoRefreshToken: false },
